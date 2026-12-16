@@ -6303,6 +6303,24 @@ class EnhancedMediaHandler:
         if not force_refresh and (input_key or (path and os.path.exists(path))):
             return
 
+        # Every button path funnels through here. Before any Telegram/Pyrogram
+        # fetch, adopt the stored S3/R2 object whenever the media identity can
+        # name one. This used to live only inside the media-cache lookup below,
+        # so a cache miss, a disabled cache or a failed descriptor lookup sent
+        # media info and other buttons back to Telegram even though the stream
+        # was already stored. The HEAD + stream check in _adopt_stored_source is
+        # the same one the buttons that follow the policy use.
+        if not force_refresh:
+            with contextlib.suppress(Exception):
+                if await self._adopt_stored_source(current_file, entry={}, session=session, user_id=user_id):
+                    session["current_file"] = current_file
+                    logger.info(
+                        "media cache: reused stored source before Telegram download for user %s (file_unique_id=%s)",
+                        user_id,
+                        _file_uid,
+                    )
+                    return
+
         file_id = current_file.get("id") or current_file.get("file_id")
         if not file_id:
             raise Exception("No file identifier available to download")
@@ -8427,12 +8445,23 @@ class EnhancedMediaHandler:
                     context.user_data.pop("awaiting_mp3_tags", None)
                     return
 
-                # Writing tags requires the bytes: fetch the stored object when
-                # this session only carries its key, rather than concatenating a
-                # None into an output path.
-                input_path = self._local_copy(current_file) or await self._resolve_local_source(
-                    current_file, require_stored_key_only=True
-                )
+                # Writing tags requires the bytes. Go through the shared guard
+                # first so the stored object is reused before Telegram, then
+                # fetch a stored object when this session only carries its key.
+                if not self._local_copy(current_file):
+                    # Writing tags is not a pipeline conversion; clear any stale
+                    # declaration before the shared fetch guard runs.
+                    _clear_pipeline_conversion(current_file)
+                    try:
+                        current_file, _ = await self._ensure_local_media(update, context, session, current_file)
+                    except Exception:
+                        logger.exception("Failed to prepare audio for mp3 tags")
+                        current_file = None
+                input_path = None
+                if current_file is not None:
+                    input_path = self._local_copy(current_file) or await self._resolve_local_source(
+                        current_file, require_stored_key_only=True
+                    )
                 if not input_path:
                     await update.message.reply_text("❌ The media is not on this disk and has no stored copy to tag.")
                     context.user_data.pop("awaiting_mp3_tags", None)
@@ -15600,6 +15629,62 @@ class EnhancedMediaHandler:
         else:
             await self.safe_edit(query, "❌ No subtitles found or extraction failed.")
 
+    async def _probe_stored_header(self, current_file: dict, ffmpeg_mod):
+        """Raw ffprobe result from the stored S3/R2 header, or ``None``.
+
+        Info-only buttons use this first. A ranged GET of the header slice (or
+        the stored library object) is enough to describe a media, so it must not
+        trigger a full Telegram/Pyrogram download.
+        """
+        import tempfile
+
+        uid = current_file.get("file_unique_id")
+        keys: list[str] = []
+        stored_key = current_file.get("input_key")
+        if isinstance(stored_key, str) and stored_key:
+            keys.append(stored_key)
+        try:
+            from utils import media_cache as _mc
+
+            if uid and _mc.cache_enabled():
+                entry = await _mc.lookup(uid, expected_size=current_file.get("size"))
+                if isinstance(entry, dict):
+                    for field in ("input_key", "header_key"):
+                        key = entry.get(field)
+                        if isinstance(key, str) and key and key not in keys:
+                            keys.append(key)
+            if uid:
+                lib_key = _mc.shared_library_key(uid)
+                if lib_key and lib_key not in keys:
+                    keys.insert(0, lib_key)
+        except Exception:
+            logger.debug("stored header: media cache lookup failed", exc_info=True)
+        if not keys:
+            return None
+        try:
+            from utils.storage import get_storage_backend
+
+            backend = await get_storage_backend()
+        except Exception:
+            backend = None
+        if backend is None:
+            return None
+        for key in keys:
+            dest = os.path.join(tempfile.gettempdir(), f"info_probe_{uuid.uuid4().hex}.bin")
+            try:
+                ok = await backend.download_range(key, dest, end=max(0, 2 * 1024 * 1024 - 1))
+                if ok and os.path.exists(dest) and os.path.getsize(dest) > 0:
+                    probe = await asyncio.to_thread(ffmpeg_mod.probe, dest)
+                    if isinstance(probe, dict) and probe.get("format") and probe.get("streams"):
+                        return probe
+            except Exception:
+                logger.debug("stored header: probe failed for key %s", key, exc_info=True)
+            finally:
+                with contextlib.suppress(OSError):
+                    if os.path.exists(dest):
+                        os.remove(dest)
+        return None
+
     async def show_full_info(self, update: Update, context: ContextTypes.DEFAULT_TYPE, session: dict):
         """Show full media information."""
         if not await self._require_callback(update):
@@ -15632,21 +15717,35 @@ class EnhancedMediaHandler:
 
         # Analysis reads the media; it is not a conversion the pipeline can run.
         _clear_pipeline_conversion(current_file)
-        current_file, _ = await self._ensure_local_media(update, context, session, current_file, query=query)
-        if current_file is None:
-            return
 
-        # Analysis reads the media itself, so it needs a real file: a stored
-        # object is fetched for it when the session has no local copy (see
-        # _resolve_local_source) instead of failing on a null path.
-        input_path = await self._resolve_local_source(current_file, require_stored_key_only=True)
-        if not input_path:
-            await self.safe_edit(query, "❌ File not available on disk.")
-            return
+        # Info needs only a header, not the whole media. Probe the stored
+        # header first (a small ranged GET from S3/R2) so a media that already
+        # has a stored object or header is not downloaded again from Telegram.
+        try:
+            probe = await self._probe_stored_header(current_file, ffmpeg_mod)
+        except Exception:
+            probe = None
+
+        if probe is None:
+            current_file, _ = await self._ensure_local_media(update, context, session, current_file, query=query)
+            if current_file is None:
+                return
+
+            # Analysis reads the media itself, so it needs a real file: a stored
+            # object is fetched for it when the session has no local copy (see
+            # _resolve_local_source) instead of failing on a null path.
+            input_path = await self._resolve_local_source(current_file, require_stored_key_only=True)
+            if not input_path:
+                await self.safe_edit(query, "❌ File not available on disk.")
+                return
+            try:
+                probe = ffmpeg_mod.probe(input_path)
+            except Exception as e:
+                logger.error(f"Error analyzing media: {e}")
+                await self.safe_edit(query, "❌ Failed to analyze media.")
+                return
 
         try:
-            probe = ffmpeg_mod.probe(input_path)
-
             # Format information
             format_info = probe.get("format", {})
             streams = probe.get("streams", [])
