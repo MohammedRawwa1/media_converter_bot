@@ -160,6 +160,7 @@ class SubtitleMergeTests(unittest.TestCase):
         for name in (
             "_apply_subtitle_file",
             "_burn_subtitle_into_current",
+            "_deliver_inline_result",
             "_ensure_local_media",
             "_local_copy",
             "_resolve_local_source",
@@ -585,6 +586,7 @@ class BatchSubtitleTests(unittest.TestCase):
         # an unexpected ``self``.
         for name in (
             "_burn_subtitle_into_current",
+            "_deliver_inline_result",
             "_ensure_local_media",
             "_local_copy",
             "_resolve_local_source",
