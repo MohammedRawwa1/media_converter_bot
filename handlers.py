@@ -205,6 +205,14 @@ class _EditUnchanged:
 
 EDIT_UNCHANGED = _EditUnchanged()
 
+# When a message cannot be edited (for example a media message that carries a
+# caption instead of text), ``safe_edit`` posts the status as a reply. Remember
+# that replacement message so every later update edits it in place instead of
+# posting a new message on every progress tick. Keyed by the original message's
+# ``(chat_id, message_id)``.
+_EDIT_FALLBACK_MESSAGES: dict[tuple, object] = {}
+_EDIT_FALLBACK_MAX = 512
+
 
 def _edit_target_ids(query, progress_msg=None) -> tuple[int | None, int | None]:
     """Return (chat_id, message_id) of the message a progress edit renders onto.
@@ -3481,9 +3489,13 @@ class EnhancedMediaHandler:
             )
             return None
 
+        _edit_key = (_chat_id, _message_id) if _chat_id is not None and _message_id is not None else None
+        _fallback_msg = _EDIT_FALLBACK_MESSAGES.get(_edit_key) if _edit_key is not None else None
         _max_retries = 3
         for _attempt in range(_max_retries):
             try:
+                if _fallback_msg is not None:
+                    return await _fallback_msg.edit_text(text, **kwargs)
                 return await query.edit_message_text(text, **kwargs)
             except RetryAfter as e:
                 _left = await telegram_flood_gate.note(getattr(e, "retry_after", None) or 5, _scope)
@@ -3529,10 +3541,30 @@ class EnhancedMediaHandler:
                     logger.debug("Ignored MessageNotModified error during edit")
                     return EDIT_UNCHANGED
 
-                # Fall back to sending a new message if editing fails for other reasons
+                # Fall back to sending a new message if editing fails for other
+                # reasons (a media message has a caption, not text). Remember the
+                # replacement so the next update edits it rather than posting yet
+                # another progress message.
                 try:
+                    if _edit_key is not None and _fallback_msg is not None:
+                        _EDIT_FALLBACK_MESSAGES.pop(_edit_key, None)
+                        _fallback_msg = None
+                    # Another watcher may have posted the replacement while this
+                    # edit was in flight; edit that one instead of posting a second.
+                    if _edit_key is not None:
+                        _existing = _EDIT_FALLBACK_MESSAGES.get(_edit_key)
+                        if _existing is not None:
+                            try:
+                                return await _existing.edit_text(text, **kwargs)
+                            except Exception:
+                                _EDIT_FALLBACK_MESSAGES.pop(_edit_key, None)
                     if getattr(query, "message", None):
-                        return await query.message.reply_text(text, **kwargs)
+                        _sent = await query.message.reply_text(text, **kwargs)
+                        if _edit_key is not None and callable(getattr(_sent, "edit_text", None)):
+                            if len(_EDIT_FALLBACK_MESSAGES) >= _EDIT_FALLBACK_MAX:
+                                _EDIT_FALLBACK_MESSAGES.clear()
+                            _EDIT_FALLBACK_MESSAGES[_edit_key] = _sent
+                        return _sent
                 except Exception:
                     logger.exception("Fallback reply_text failed after edit BadRequest")
 
@@ -8228,17 +8260,13 @@ class EnhancedMediaHandler:
         # If pipeline queued a job (big file), watch it and return.
         # Don't create a duplicate local job or cancel the pipeline job.
         if current_file.get("_pipeline_job_id"):
-            _pipeline_job_id = current_file["_pipeline_job_id"]
-            kb = InlineKeyboardMarkup(
-                [[InlineKeyboardButton("❌ Cancel", callback_data=f"cancel_job:{_pipeline_job_id}")]]
+            await self._watch_pipeline_job(
+                update,
+                context,
+                current_file["_pipeline_job_id"],
+                f"✅ Large file queued (Job: {current_file['_pipeline_job_id'][:8]}...). I'll send the result when ready.",
+                query=query,
             )
-            await self.safe_edit(
-                query,
-                f"✅ Large file queued (Job: {_pipeline_job_id[:8]}...). I'll send the result when ready.",
-                reply_markup=kb,
-            )
-            with contextlib.suppress(RuntimeError):
-                asyncio.create_task(self._watch_job_progress(query, _pipeline_job_id, bot=context.bot))
             return
 
         # Enqueue conversion job to Redis so a worker handles heavy lifting
@@ -9072,36 +9100,19 @@ class EnhancedMediaHandler:
 
             caption = _metadata_caption(current)
             delivery_name = _video_delivery_name(current, out_path)
-            upload_mode = _user_upload_mode(user_id)
-            size = 0
-            with contextlib.suppress(OSError):
-                size = os.path.getsize(out_path)
-            sent = False
-            # An output over the Bot API's ceiling takes the userbot (MTProto)
-            # road - the same one an over-limit split part takes.
-            if size > config.BOT_API_MAX_BYTES and getattr(config, "ENABLE_USERBOT", False):
-                sent = await self._send_part_via_userbot(
-                    update.effective_chat.id,
-                    out_path,
-                    caption,
-                    delivery_name,
-                    False,
-                    current,
-                    delivery_name,
-                    user_id=user_id,
-                    as_document=(upload_mode == _UPLOAD_MODE_FILE),
-                )
-            if not sent:
-                sent = bool(
-                    await self._send_video_result(
-                        context.bot,
-                        update.effective_chat.id,
-                        out_path,
-                        caption=caption,
-                        delivery_name=delivery_name,
-                        upload_mode=upload_mode,
-                    )
-                )
+            # Same shared delivery as every other button: the size tier picks
+            # the Bot API or the userbot, and a failure is reported through
+            # notify instead of being hidden.
+            sent = await self._deliver_inline_result(
+                update,
+                context,
+                out_path,
+                current,
+                kind="video",
+                delivery_name=delivery_name,
+                caption=caption,
+                notify=notify,
+            )
             return (True, "") if sent else (False, "the file could not be delivered")
         finally:
             with contextlib.suppress(OSError):
@@ -12770,17 +12781,13 @@ class EnhancedMediaHandler:
             return
         # If the pipeline queued a job (big file), watch it and return.
         if current_file.get("_pipeline_job_id"):
-            _pipeline_job_id = current_file["_pipeline_job_id"]
-            kb = InlineKeyboardMarkup(
-                [[InlineKeyboardButton("❌ Cancel", callback_data=f"cancel_job:{_pipeline_job_id}")]]
+            await self._watch_pipeline_job(
+                update,
+                context,
+                current_file["_pipeline_job_id"],
+                f"✅ Large file queued (Job: {current_file['_pipeline_job_id'][:8]}...). I'll send the video when ready.",
+                query=query,
             )
-            await self.safe_edit(
-                query,
-                f"✅ Large file queued (Job: {_pipeline_job_id[:8]}...). I'll send the video when ready.",
-                reply_markup=kb,
-            )
-            with contextlib.suppress(RuntimeError):
-                asyncio.create_task(self._watch_job_progress(query, _pipeline_job_id, bot=context.bot))
             return
 
         # Enqueue the job so a worker handles the encoding, progress and delivery
@@ -13279,24 +13286,21 @@ class EnhancedMediaHandler:
                 success = await self.converter.optimize_video(_local, output_path, "medium", crf_value)
 
             if success and os.path.exists(output_path):
-                file_size = os.path.getsize(output_path)
-                if file_size > 2 * 1024**3:  # 2GB
-                    await notify(
-                        f"❌ Compressed file still too large ({file_size // 1024 // 1024}MB).\nTry higher compression.",
-                    )
-                    with contextlib.suppress(OSError):
-                        os.remove(output_path)
-                else:
-                    await self._send_video_result(
-                        context.bot,
-                        update.effective_chat.id,
+                try:
+                    delivered = await self._deliver_inline_result(
+                        update,
+                        context,
                         output_path,
-                        caption=_metadata_caption(current_file),
+                        current_file,
+                        kind="video",
                         delivery_name=_video_delivery_name(current_file, output_path),
-                        upload_mode=_user_upload_mode(update.effective_user.id),
+                        caption=_metadata_caption(current_file),
+                        notify=notify,
                     )
+                finally:
                     with contextlib.suppress(OSError):
                         os.remove(output_path)
+                if delivered:
                     await notify(f"✅ Compression complete (CRF {crf}). Here is your file.")
             else:
                 await notify("❌ Compression failed.")
@@ -13326,17 +13330,14 @@ class EnhancedMediaHandler:
         if current_file is None:
             return
         if current_file.get("_pipeline_job_id"):
-            _pipeline_job_id = current_file["_pipeline_job_id"]
-            kb = InlineKeyboardMarkup(
-                [[InlineKeyboardButton("❌ Cancel", callback_data=f"cancel_job:{_pipeline_job_id}")]]
-            )
-            await notify(
-                f"✅ Large file queued (Job: {_pipeline_job_id[:8]}...). I'll send the compressed video when ready.",
-                reply_markup=kb,
+            _summary = (
+                f"✅ Large file queued (Job: {current_file['_pipeline_job_id'][:8]}...). "
+                "I'll send the compressed video when ready."
             )
             if query is not None:
-                with contextlib.suppress(RuntimeError):
-                    asyncio.create_task(self._watch_job_progress(query, _pipeline_job_id, bot=context.bot))
+                await self._watch_pipeline_job(update, context, current_file["_pipeline_job_id"], _summary, query=query)
+            else:
+                await notify(_summary)
             return
 
         # ── Cancel any stale pipeline job so user's specific settings take effect ──
@@ -14403,15 +14404,20 @@ class EnhancedMediaHandler:
         success = await self.converter.change_resolution(input_path, output_path, width, height)
 
         if success and os.path.exists(output_path):
-            await self._send_video_result(
-                context.bot,
-                update.effective_chat.id,
-                output_path,
-                caption=_metadata_caption(current_file),
-                delivery_name=_video_delivery_name(current_file, output_path),
-                upload_mode=_user_upload_mode(update.effective_user.id),
-            )
-            os.remove(output_path)
+            try:
+                await self._deliver_inline_result(
+                    update,
+                    context,
+                    output_path,
+                    current_file,
+                    kind="video",
+                    delivery_name=_video_delivery_name(current_file, output_path),
+                    caption=_metadata_caption(current_file),
+                    notify=lambda _text: self.safe_edit(query, _text),
+                )
+            finally:
+                with contextlib.suppress(OSError):
+                    os.remove(output_path)
         else:
             await self.safe_edit(query, "❌ Failed to change resolution.")
 
@@ -14486,17 +14492,13 @@ class EnhancedMediaHandler:
             return
         # If pipeline queued a job (big file), watch it and return.
         if current_file.get("_pipeline_job_id"):
-            _pipeline_job_id = current_file["_pipeline_job_id"]
-            kb = InlineKeyboardMarkup(
-                [[InlineKeyboardButton("❌ Cancel", callback_data=f"cancel_job:{_pipeline_job_id}")]]
+            await self._watch_pipeline_job(
+                update,
+                context,
+                current_file["_pipeline_job_id"],
+                f"✅ Large file queued (Job: {current_file['_pipeline_job_id'][:8]}...). I'll send the result when ready.",
+                query=query,
             )
-            await self.safe_edit(
-                query,
-                f"✅ Large file queued (Job: {_pipeline_job_id[:8]}...). I'll send the result when ready.",
-                reply_markup=kb,
-            )
-            with contextlib.suppress(RuntimeError):
-                asyncio.create_task(self._watch_job_progress(query, _pipeline_job_id, bot=context.bot))
             return
 
         # ── Cancel any stale pipeline job so user's specific settings take effect ──
@@ -14577,15 +14579,20 @@ class EnhancedMediaHandler:
         success, _ = await self.converter.execute_ffmpeg(cmd, input_path, output_path)
 
         if success and os.path.exists(output_path):
-            await self._send_video_result(
-                context.bot,
-                update.effective_chat.id,
-                output_path,
-                caption=_metadata_caption(current_file),
-                delivery_name=_video_delivery_name(current_file, output_path),
-                upload_mode=_user_upload_mode(update.effective_user.id),
-            )
-            os.remove(output_path)
+            try:
+                await self._deliver_inline_result(
+                    update,
+                    context,
+                    output_path,
+                    current_file,
+                    kind="video",
+                    delivery_name=_video_delivery_name(current_file, output_path),
+                    caption=_metadata_caption(current_file),
+                    notify=lambda _text: self.safe_edit(query, _text),
+                )
+            finally:
+                with contextlib.suppress(OSError):
+                    os.remove(output_path)
         else:
             await self.safe_edit(query, "❌ Optimization failed.")
 
@@ -14633,17 +14640,13 @@ class EnhancedMediaHandler:
             return
         # If pipeline queued a job (big file), watch it and return.
         if current_file.get("_pipeline_job_id"):
-            _pipeline_job_id = current_file["_pipeline_job_id"]
-            kb = InlineKeyboardMarkup(
-                [[InlineKeyboardButton("❌ Cancel", callback_data=f"cancel_job:{_pipeline_job_id}")]]
+            await self._watch_pipeline_job(
+                update,
+                context,
+                current_file["_pipeline_job_id"],
+                f"✅ Large file queued (Job: {current_file['_pipeline_job_id'][:8]}...). I'll send the result when ready.",
+                query=query,
             )
-            await self.safe_edit(
-                query,
-                f"✅ Large file queued (Job: {_pipeline_job_id[:8]}...). I'll send the result when ready.",
-                reply_markup=kb,
-            )
-            with contextlib.suppress(RuntimeError):
-                asyncio.create_task(self._watch_job_progress(query, _pipeline_job_id, bot=context.bot))
             return
 
         # ── Cancel any stale pipeline job so user's specific settings take effect ──
@@ -14958,17 +14961,13 @@ class EnhancedMediaHandler:
             return
         # If pipeline queued a job (big file), watch it and return.
         if current_file.get("_pipeline_job_id"):
-            _pipeline_job_id = current_file["_pipeline_job_id"]
-            kb = InlineKeyboardMarkup(
-                [[InlineKeyboardButton("❌ Cancel", callback_data=f"cancel_job:{_pipeline_job_id}")]]
+            await self._watch_pipeline_job(
+                update,
+                context,
+                current_file["_pipeline_job_id"],
+                f"✅ Large file queued (Job: {current_file['_pipeline_job_id'][:8]}...). I'll send the result when ready.",
+                query=query,
             )
-            await self.safe_edit(
-                query,
-                f"✅ Large file queued (Job: {_pipeline_job_id[:8]}...). I'll send the result when ready.",
-                reply_markup=kb,
-            )
-            with contextlib.suppress(RuntimeError):
-                asyncio.create_task(self._watch_job_progress(query, _pipeline_job_id, bot=context.bot))
             return
 
         # ── Cancel any stale pipeline job so user's specific settings take effect ──
@@ -15113,17 +15112,13 @@ class EnhancedMediaHandler:
             return
         # If pipeline queued a job (big file), watch it and return.
         if current_file.get("_pipeline_job_id"):
-            _pipeline_job_id = current_file["_pipeline_job_id"]
-            kb = InlineKeyboardMarkup(
-                [[InlineKeyboardButton("❌ Cancel", callback_data=f"cancel_job:{_pipeline_job_id}")]]
+            await self._watch_pipeline_job(
+                update,
+                context,
+                current_file["_pipeline_job_id"],
+                f"✅ Large file queued (Job: {current_file['_pipeline_job_id'][:8]}...). I'll send the result when ready.",
+                query=query,
             )
-            await self.safe_edit(
-                query,
-                f"✅ Large file queued (Job: {_pipeline_job_id[:8]}...). I'll send the result when ready.",
-                reply_markup=kb,
-            )
-            with contextlib.suppress(RuntimeError):
-                asyncio.create_task(self._watch_job_progress(query, _pipeline_job_id, bot=context.bot))
             return
 
         # ── Cancel any stale pipeline job so user's specific settings take effect ──
@@ -16669,13 +16664,15 @@ class EnhancedMediaHandler:
                 try:
                     success = await self.converter.change_resolution(input_path, output_path, width, height)
                     if success and os.path.exists(output_path):
-                        await self._send_video_result(
-                            context.bot,
-                            update.effective_chat.id,
+                        await self._deliver_inline_result(
+                            update,
+                            context,
                             output_path,
-                            caption=_metadata_caption(current_file),
+                            current_file,
+                            kind="video",
                             delivery_name=_video_delivery_name(current_file, output_path),
-                            upload_mode=_user_upload_mode(update.effective_user.id),
+                            caption=_metadata_caption(current_file),
+                            notify=update.message.reply_text,
                         )
                     else:
                         await update.message.reply_text("❌ Failed to change resolution.")
@@ -16945,13 +16942,15 @@ class EnhancedMediaHandler:
                 try:
                     success = await self.converter.change_framerate(input_path, output_path, fps)
                     if success and os.path.exists(output_path):
-                        await self._send_video_result(
-                            context.bot,
-                            update.effective_chat.id,
+                        await self._deliver_inline_result(
+                            update,
+                            context,
                             output_path,
-                            caption=_metadata_caption(current_file),
+                            current_file,
+                            kind="video",
                             delivery_name=_video_delivery_name(current_file, output_path),
-                            upload_mode=_user_upload_mode(update.effective_user.id),
+                            caption=_metadata_caption(current_file),
+                            notify=update.message.reply_text,
                         )
                     else:
                         await update.message.reply_text("❌ Failed to change framerate.")
@@ -17034,15 +17033,20 @@ class EnhancedMediaHandler:
                     success, _ = await self.converter.execute_ffmpeg(cmd, input_path, output_path)
 
                     if success and os.path.exists(output_path):
-                        await self._send_video_result(
-                            context.bot,
-                            update.effective_chat.id,
-                            output_path,
-                            caption=_metadata_caption(current_file),
-                            delivery_name=_video_delivery_name(current_file, output_path),
-                            upload_mode=_user_upload_mode(update.effective_user.id),
-                        )
-                        os.remove(output_path)
+                        try:
+                            await self._deliver_inline_result(
+                                update,
+                                context,
+                                output_path,
+                                current_file,
+                                kind="video",
+                                delivery_name=_video_delivery_name(current_file, output_path),
+                                caption=_metadata_caption(current_file),
+                                notify=update.message.reply_text,
+                            )
+                        finally:
+                            with contextlib.suppress(OSError):
+                                os.remove(output_path)
                     else:
                         await update.message.reply_text("❌ Optimization failed.")
             except Exception:
@@ -17129,15 +17133,20 @@ class EnhancedMediaHandler:
                 success = await self.converter.edit_metadata(input_path, output_path, metadata)
 
                 if success and os.path.exists(output_path):
-                    await self._send_video_result(
-                        context.bot,
-                        update.effective_chat.id,
-                        output_path,
-                        caption=_metadata_caption(current_file),
-                        delivery_name=_video_delivery_name(current_file, output_path),
-                        upload_mode=_user_upload_mode(update.effective_user.id),
-                    )
-                    os.remove(output_path)
+                    try:
+                        await self._deliver_inline_result(
+                            update,
+                            context,
+                            output_path,
+                            current_file,
+                            kind="video",
+                            delivery_name=_video_delivery_name(current_file, output_path),
+                            caption=_metadata_caption(current_file),
+                            notify=update.message.reply_text,
+                        )
+                    finally:
+                        with contextlib.suppress(OSError):
+                            os.remove(output_path)
                 else:
                     await update.message.reply_text("❌ Failed to update metadata.")
             except json.JSONDecodeError:
